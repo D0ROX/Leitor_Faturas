@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Leitor de Faturas</title>
+    <link rel="stylesheet" href="/style.css?v=3" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <p class="eyebrow">Extração de PDFs</p>
+          <h1>Leitor de Faturas</h1>
+        </div>
+        <button id="clearButton" class="ghost" type="button">Limpar</button>
+      </section>
+
+      <section class="upload-panel">
+        <label class="dropzone" for="pdfInput">
+          <input id="pdfInput" type="file" accept="application/pdf,.pdf" multiple />
+          <span class="drop-title">Carregar documentos</span>
+          <span class="drop-subtitle">Selecione um ou vários PDFs no mesmo layout</span>
+        </label>
+        <div id="fileList" class="file-list"></div>
+      </section>
+
+      <section id="status" class="status hidden"></section>
+      <section id="output" class="output"></section>
+    </main>
+
+    <script src="/app.js?v=3"></script>
+  </body>
+</html>

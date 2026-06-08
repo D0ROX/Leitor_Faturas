@@ -1,0 +1,25 @@
+# Runtime/generated files
+__pycache__/
+*.py[cod]
+server.log
+server.err.log
+response-test.json
+download-test.xlsx
+
+# Build artifacts
+build/
+dist/
+*.spec
+
+# Generated outputs and user uploads
+outputs/
+*.pdf
+
+# Local/private plugin experiments
+plugins/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
