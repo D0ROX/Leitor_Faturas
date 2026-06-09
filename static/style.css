@@ -237,6 +237,69 @@ h3 {
   font-size: 0.98rem;
 }
 
+.validation {
+  padding: 14px;
+  background: #f7fbf9;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.validation h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.validation-badge {
+  display: inline-flex;
+  min-width: 72px;
+  justify-content: center;
+  padding: 4px 8px;
+  color: #ffffff;
+  font-size: 0.72rem;
+  font-weight: 900;
+  text-transform: uppercase;
+  background: var(--danger);
+  border-radius: 8px;
+}
+
+.validation-badge.ok {
+  background: var(--accent);
+}
+
+.validation-summary,
+.validation-ok {
+  margin: 0;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.validation-list {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.validation-list li {
+  padding: 10px;
+  background: #fff7e4;
+  border-left: 4px solid var(--amber);
+  border-radius: 8px;
+}
+
+.validation-list strong,
+.validation-list small {
+  display: block;
+}
+
+.validation-list small {
+  margin-top: 4px;
+  color: var(--muted);
+}
+
 .table-wrap {
   overflow-x: auto;
   border: 1px solid var(--line);

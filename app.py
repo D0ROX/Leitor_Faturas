@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import traceback
+import unicodedata
 import uuid
 import webbrowser
 from dataclasses import dataclass
@@ -62,6 +63,10 @@ def normalize_key(value: str | None) -> str:
     if not value:
         return ""
     normalized = normalize_spaces(value).lower()
+    normalized = "".join(
+        char for char in unicodedata.normalize("NFKD", normalized)
+        if not unicodedata.combining(char)
+    )
     replacements = {
         "p/b": "pb",
         "mono": "pb",
@@ -130,6 +135,59 @@ def row_value_after_label(raw_text: str, label: str) -> str | None:
     return None
 
 
+def report_period_line(raw_text: str, rows: list[dict[str, Any]]) -> str | None:
+    label_key = "periodo do relatorio"
+    for row in rows:
+        if label_key in normalize_key(row["text"]):
+            return row["text"]
+
+    for line in raw_text.splitlines():
+        normalized = normalize_spaces(line)
+        if label_key in normalize_key(normalized):
+            return normalized
+
+    return None
+
+
+def report_month_line(raw_text: str, rows: list[dict[str, Any]]) -> str | None:
+    month_pattern = (
+        r"(?:janeiro|fevereiro|marco|março|abril|maio|junho|julho|"
+        r"agosto|setembro|outubro|novembro|dezembro)\s+20\d{2}"
+    )
+    for row in rows:
+        text = normalize_spaces(row["text"])
+        if re.fullmatch(month_pattern, text, flags=re.IGNORECASE):
+            return text
+
+    for line in raw_text.splitlines():
+        text = normalize_spaces(line)
+        if re.fullmatch(month_pattern, text, flags=re.IGNORECASE):
+            return text
+
+    return None
+
+
+def period_dates_from_text(value: str | None) -> tuple[str, str] | None:
+    if not value:
+        return None
+    match = re.search(
+        r"(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{4}))?"
+        r"\s+(?:A|À|Á)\s+"
+        r"(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{4})",
+        value,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    start_day, start_month, start_year, end_day, end_month, end_year = match.groups()
+    start_year = start_year or end_year
+    return (
+        f"{int(start_day):02d}/{int(start_month):02d}/{start_year}",
+        f"{int(end_day):02d}/{int(end_month):02d}/{end_year}",
+    )
+
+
 def extract_locacao(raw_text: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     locacao: list[dict[str, Any]] = []
     monthly_rows = re.findall(
@@ -196,11 +254,266 @@ def service_costs_from_raw(raw_text: str) -> list[dict[str, Any]]:
     return costs
 
 
+def canonical_tipo(value: str | None) -> str | None:
+    if not value:
+        return None
+    match = re.search(r"\bTipo\s+([IVX]+)\b", value, flags=re.IGNORECASE)
+    if not match:
+        return normalize_spaces(value)
+    return f"Tipo {match.group(1).upper()}"
+
+
+def services_from_raw_text(raw_text: str) -> list[dict[str, Any]]:
+    text = normalize_spaces(raw_text)
+    description_pattern = (
+        r"Impress(?:ões|oes)\s+e\s+c[oó]pias\s+e\s+"
+        r"(?:P/B|COLOR|MONO)\s+A[34]"
+    )
+    service_pattern = re.compile(
+        rf"\b(Tipo\s+[IVX]+)\s+({description_pattern})\s+"
+        r"R\$\s*([\d.,]+)\s+([\d.]+)\s+([\d.,]+)\s*R\$",
+        flags=re.IGNORECASE,
+    )
+
+    services: list[dict[str, Any]] = []
+    for match in service_pattern.finditer(text):
+        tipo, descricao, custo, impresso, total = match.groups()
+        service = {
+            "tipo": canonical_tipo(tipo),
+            "descricao": normalize_spaces(descricao),
+            "impresso_no_mes": int_from_br(impresso),
+            "custo_unitario": money_from_br(custo),
+            "custo_unitario_texto": f"R$ {custo}",
+            "total": money_from_br(total),
+            "total_texto": f"R$ {total}",
+        }
+        service["descricao"] = service_description(service, service.get("descricao"))
+        services.append(service)
+
+    return services
+
+
+def description_from_unit_cost(custo_unitario: float | None) -> str | None:
+    if custo_unitario is None:
+        return None
+    known_descriptions = [
+        (0.0804, "Impressões e cópias e P/B A4"),
+        (0.1223, "Impressões e cópias e P/B A4"),
+        (0.1222, "Impressões e cópias e MONO A4"),
+        (0.3785, "Impressões e cópias e COLOR A4"),
+        (0.3769, "Impressões e cópias e COLOR A4"),
+        (0.2446, "Impressões e cópias e P/B A3"),
+        (0.2444, "Impressões e cópias e MONO A3"),
+        (0.7570, "Impressões e cópias e COLOR A3"),
+        (0.7538, "Impressões e cópias e COLOR A3"),
+    ]
+    for known_cost, description in known_descriptions:
+        if abs(custo_unitario - known_cost) <= 0.0001:
+            return description
+    return None
+
+
+def description_conflicts_with_cost(description: str | None, cost_description: str | None) -> bool:
+    if not description or not cost_description:
+        return False
+    description_key = normalize_key(description)
+    cost_key = normalize_key(cost_description)
+    for token in ("color", "pb", "a3", "a4"):
+        if (token in description_key) != (token in cost_key):
+            return True
+    return False
+
+
+def service_description(service: dict[str, Any], extracted_description: str | None) -> str | None:
+    cost_description = description_from_unit_cost(service.get("custo_unitario"))
+    if description_conflicts_with_cost(extracted_description, cost_description):
+        return cost_description
+    return extracted_description or cost_description
+
+
+def service_total_tolerance(quantity: int | None = None) -> float:
+    if not quantity:
+        return 0.05
+    return max(0.05, (quantity * 0.00005) + 0.01)
+
+
+def quantity_from_cost(custo_unitario: float | None, total: float | None) -> int | None:
+    if custo_unitario is None or total is None:
+        return None
+    if total == 0:
+        return 0
+    if custo_unitario <= 0:
+        return None
+
+    quantity = int(round(total / custo_unitario))
+    if quantity < 0:
+        return None
+
+    # Totals in the invoice are rounded to cents, while unit costs have four
+    # decimals. The real unit cost may have more precision than the displayed
+    # value, so the accepted difference scales with the inferred quantity.
+    if abs((quantity * custo_unitario) - total) <= service_total_tolerance(quantity):
+        return quantity
+    return None
+
+
+def validation_check(status: str, mensagem: str, **extra: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {"status": status, "mensagem": mensagem}
+    item.update(extra)
+    return item
+
+
+def validation_result(items: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = {"ok": 0, "info": 0, "atencao": 0}
+    for item in items:
+        status = item.get("status")
+        if status in counts:
+            counts[status] += 1
+    return {
+        "status": "atencao" if counts["atencao"] else "ok",
+        "resumo": counts,
+        "itens": items,
+    }
+
+
+def service_label(service: dict[str, Any]) -> str:
+    return normalize_spaces(f"{service.get('tipo') or '-'} - {service.get('descricao') or '-'}")
+
+
+def service_summary_totals_from_raw(raw_text: str) -> dict[str, Any]:
+    lines = [normalize_spaces(line) for line in raw_text.splitlines() if normalize_spaces(line)]
+    for line in lines:
+        match = re.match(r"^Total\s+([\d.]+)\s+([\d.,]+)\s*R\$$", line, flags=re.IGNORECASE)
+        if match:
+            return {
+                "impresso_no_mes": int_from_br(match.group(1)),
+                "total": money_from_br(match.group(2)),
+                "total_texto": f"R$ {match.group(2)}",
+            }
+    return {}
+
+
+def validate_extraction(raw_text: str, services: list[dict[str, Any]]) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+    services_with_quantity = [
+        service for service in services
+        if service.get("impresso_no_mes") is not None
+    ]
+
+    if services_with_quantity:
+        checks.append(
+            validation_check(
+                "ok",
+                "Servicos de impressao foram extraidos com quantidade.",
+                quantidade=len(services_with_quantity),
+            )
+        )
+    else:
+        checks.append(validation_check("atencao", "Nenhum servico de impressao foi extraido com quantidade."))
+
+    inconsistent_lines = []
+    checked_lines = 0
+    for service in services_with_quantity:
+        quantity = service.get("impresso_no_mes")
+        unit_cost = service.get("custo_unitario")
+        total = service.get("total")
+        if quantity is None or unit_cost is None or total is None:
+            continue
+        checked_lines += 1
+        calculated = round(quantity * unit_cost, 2)
+        tolerance = service_total_tolerance(quantity)
+        if abs(calculated - total) > tolerance:
+            inconsistent_lines.append(
+                {
+                    "servico": service_label(service),
+                    "quantidade": quantity,
+                    "custo_unitario": unit_cost,
+                    "total_extraido": total,
+                    "total_calculado": calculated,
+                    "tolerancia": round(tolerance, 2),
+                }
+            )
+
+    if inconsistent_lines:
+        for line in inconsistent_lines:
+            checks.append(
+                validation_check(
+                    "atencao",
+                    "Quantidade x custo unitario nao bate com o total da linha.",
+                    **line,
+                )
+            )
+    elif checked_lines:
+        checks.append(
+            validation_check(
+                "ok",
+                "Quantidade x custo unitario bate com o total das linhas conferidas.",
+                quantidade=checked_lines,
+            )
+        )
+    else:
+        checks.append(validation_check("info", "Sem custo e total suficientes para conferir as linhas individualmente."))
+
+    raw_totals = service_summary_totals_from_raw(raw_text)
+    total_quantity = raw_totals.get("impresso_no_mes")
+    if total_quantity is not None:
+        extracted_quantity = sum(service.get("impresso_no_mes") or 0 for service in services_with_quantity)
+        if extracted_quantity == total_quantity:
+            checks.append(
+                validation_check(
+                    "ok",
+                    "Soma das quantidades extraidas bate com o total da fatura.",
+                    total_fatura=total_quantity,
+                    total_extraido=extracted_quantity,
+                )
+            )
+        else:
+            checks.append(
+                validation_check(
+                    "atencao",
+                    "Soma das quantidades extraidas diverge do total da fatura.",
+                    total_fatura=total_quantity,
+                    total_extraido=extracted_quantity,
+                )
+            )
+    else:
+        checks.append(validation_check("info", "Total geral de impressoes nao foi encontrado para conferencia."))
+
+    total_value = raw_totals.get("total")
+    if total_value is not None:
+        extracted_value = round(sum(service.get("total") or 0 for service in services_with_quantity), 2)
+        if abs(extracted_value - total_value) <= 0.05:
+            checks.append(
+                validation_check(
+                    "ok",
+                    "Soma dos totais de servico bate com o total de impressao da fatura.",
+                    total_fatura=total_value,
+                    total_extraido=extracted_value,
+                )
+            )
+        else:
+            checks.append(
+                validation_check(
+                    "atencao",
+                    "Soma dos totais de servico diverge do total de impressao da fatura.",
+                    total_fatura=total_value,
+                    total_extraido=extracted_value,
+                )
+            )
+
+    return validation_result(checks)
+
+
 def extract_services(raw_text: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    raw_services = services_from_raw_text(raw_text)
+    if raw_services:
+        fill_missing_service_counts(raw_text, raw_services)
+        return raw_services
+
     service_rows = [
         row
         for row in rows
-        if row["text"].startswith("Tipo ")
+        if re.match(r"Tipo\s+[IVX]+\b", row["text"], flags=re.IGNORECASE)
         and any("Impress" in item["text"] for item in row["items"])
     ]
     costs = service_costs_from_raw(raw_text)
@@ -208,34 +521,51 @@ def extract_services(raw_text: str, rows: list[dict[str, Any]]) -> list[dict[str
     services: list[dict[str, Any]] = []
     for index, row in enumerate(service_rows):
         items = row["items"]
-        tipo = next((item["text"] for item in items if item["text"].startswith("Tipo ")), None)
+        tipo = next((item["text"] for item in items if re.match(r"Tipo\s+[IVX]+\b", item["text"], flags=re.IGNORECASE)), None)
         descricao = next((item["text"] for item in items if "Impress" in item["text"]), None)
         impresso = next((item["text"] for item in items if 450 <= item["x"] <= 490 and re.fullmatch(r"[\d.]+", item["text"])), None)
         row_cost = costs[index] if index < len(costs) else {}
 
-        services.append(
-            {
-                "tipo": tipo,
-                "descricao": descricao,
-                "impresso_no_mes": int_from_br(impresso),
-                "custo_unitario": row_cost.get("custo_unitario"),
-                "custo_unitario_texto": row_cost.get("custo_unitario_texto"),
-                "total": row_cost.get("total"),
-                "total_texto": row_cost.get("total_texto"),
-            }
-        )
+        service = {
+            "tipo": canonical_tipo(tipo),
+            "descricao": descricao,
+            "impresso_no_mes": int_from_br(impresso),
+            "custo_unitario": row_cost.get("custo_unitario"),
+            "custo_unitario_texto": row_cost.get("custo_unitario_texto"),
+            "total": row_cost.get("total"),
+            "total_texto": row_cost.get("total_texto"),
+        }
+        service["descricao"] = service_description(service, service.get("descricao"))
+        services.append(service)
 
     fill_missing_service_counts(raw_text, services)
     return services
 
 
 def fill_missing_service_counts(raw_text: str, services: list[dict[str, Any]]) -> None:
+    for service in services:
+        if service.get("impresso_no_mes") is not None:
+            continue
+        service["impresso_no_mes"] = quantity_from_cost(
+            service.get("custo_unitario"),
+            service.get("total"),
+        )
+
+    description_counts: dict[str, int] = {}
+    for service in services:
+        description_key = normalize_key(service.get("descricao"))
+        if description_key:
+            description_counts[description_key] = description_counts.get(description_key, 0) + 1
+
     lines = [normalize_spaces(line) for line in raw_text.splitlines() if normalize_spaces(line)]
     for service in services:
         if service.get("impresso_no_mes") is not None or not service.get("descricao"):
             continue
         if service.get("total") == 0.0:
             service["impresso_no_mes"] = 0
+            continue
+        description_key = normalize_key(service.get("descricao"))
+        if description_counts.get(description_key, 0) != 1:
             continue
         desc = service["descricao"].lower()
         for line in lines:
@@ -244,12 +574,6 @@ def fill_missing_service_counts(raw_text: str, services: list[dict[str, Any]]) -
                 if match:
                     service["impresso_no_mes"] = int(match.group(1))
                     break
-
-    remaining_numbers = [int_from_br(match) for match in re.findall(r"^\s*([\d.]+)\s*$", raw_text, flags=re.MULTILINE)]
-    remaining_numbers = [number for number in remaining_numbers if number is not None]
-    for service in services:
-        if service.get("impresso_no_mes") is None and remaining_numbers:
-            service["impresso_no_mes"] = remaining_numbers.pop(0)
 
 
 def extract_totals(raw_text: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -307,8 +631,16 @@ def parse_pdf(path: Path, filename: str) -> dict[str, Any]:
     raw_text = "\n".join(all_raw_text)
     rows = visual_rows(all_items)
 
-    period_line = find_next_row(rows, "PERÍODO DO RELATÓRIO") or row_value_after_label(raw_text, "PERÍODO DO RELATÓRIO")
-    period_match = re.search(r"(\d{2}/\d{2}/\d{4})\s+A\s+(\d{2}/\d{2}/\d{4})", period_line or "")
+    period_line = (
+        find_next_row(rows, "PERÍODO DO RELATÓRIO")
+        or row_value_after_label(raw_text, "PERÍODO DO RELATÓRIO")
+        or report_period_line(raw_text, rows)
+    )
+    month_line = report_month_line(raw_text, rows)
+    period_dates = period_dates_from_text(period_line)
+    locacao = extract_locacao(raw_text, rows)
+    services = extract_services(raw_text, rows)
+    totals = extract_totals(raw_text, rows)
 
     return {
         "arquivo": filename,
@@ -316,12 +648,14 @@ def parse_pdf(path: Path, filename: str) -> dict[str, Any]:
         "cliente": find_next_row(rows, "CLIENTE") or row_value_after_label(raw_text, "CLIENTE"),
         "periodo": {
             "texto": period_line,
-            "inicio": period_match.group(1) if period_match else None,
-            "fim": period_match.group(2) if period_match else None,
+            "competencia": month_line,
+            "inicio": period_dates[0] if period_dates else None,
+            "fim": period_dates[1] if period_dates else None,
         },
-        "locacao": extract_locacao(raw_text, rows),
-        "servicos_impressao": extract_services(raw_text, rows),
-        "totais": extract_totals(raw_text, rows),
+        "locacao": locacao,
+        "servicos_impressao": services,
+        "totais": totals,
+        "conferencia": validate_extraction(raw_text, services),
         "texto_bruto": raw_text,
     }
 
@@ -335,7 +669,7 @@ def org_sigla(cliente: str | None) -> str:
 
 
 def target_month(periodo: dict[str, Any]) -> tuple[int, int] | None:
-    text = normalize_key(periodo.get("texto"))
+    text = normalize_key(periodo.get("competencia") or periodo.get("texto"))
     month_names = {
         "janeiro": 1,
         "fevereiro": 2,
@@ -407,8 +741,10 @@ def build_workbook(documents: list[dict[str, Any]]) -> dict[str, Any] | None:
     model_sheet = workbook[model_sheet_name]
     previews: list[dict[str, Any]] = []
     filled_summary: list[dict[str, Any]] = []
+    workbook_checks: list[dict[str, Any]] = []
 
     sheets_by_sigla: dict[str, Any] = {}
+    written_cells: dict[tuple[str, int, int], str] = {}
     model_sheet_available = True
 
     for document in documents:
@@ -430,29 +766,136 @@ def build_workbook(documents: list[dict[str, Any]]) -> dict[str, Any] | None:
         ws["B1"] = sigla
         month_year = target_month(document.get("periodo", {}))
         month_col = find_month_column(ws, month_year) if month_year else None
+        sheet_checks: list[dict[str, Any]] = []
+
+        if month_col:
+            sheet_checks.append(
+                validation_check(
+                    "ok",
+                    "Mes da fatura localizado na planilha.",
+                    arquivo=document.get("arquivo"),
+                    aba=ws.title,
+                    mes=f"{month_year[0]:02d}/{month_year[1]}" if month_year else None,
+                    coluna=get_column_letter(month_col),
+                )
+            )
+        else:
+            sheet_checks.append(
+                validation_check(
+                    "atencao",
+                    "Mes da fatura nao foi localizado na planilha.",
+                    arquivo=document.get("arquivo"),
+                    aba=ws.title,
+                    mes=f"{month_year[0]:02d}/{month_year[1]}" if month_year else None,
+                )
+            )
 
         filled_cells: list[dict[str, Any]] = []
-        if month_col:
-            for service in document.get("servicos_impressao", []):
-                quantity = service.get("impresso_no_mes")
-                if quantity is None:
-                    continue
-                for row in range(5, 15):
-                    row_tipo = ws.cell(row, 2).value
-                    row_desc = ws.cell(row, 3).value
-                    if row_matches_service(str(row_tipo), str(row_desc), service):
-                        cell = ws.cell(row, month_col)
-                        cell.value = quantity
-                        cell.number_format = "0"
-                        filled_cells.append(
-                            {
-                                "celula": f"{get_column_letter(month_col)}{row}",
-                                "tipo": service.get("tipo"),
-                                "descricao": service.get("descricao"),
-                                "quantidade": quantity,
-                            }
-                        )
-                        break
+        services_to_fill = [
+            service for service in document.get("servicos_impressao", [])
+            if service.get("impresso_no_mes") is not None
+        ]
+        if not services_to_fill:
+            sheet_checks.append(
+                validation_check(
+                    "atencao",
+                    "Nenhum servico extraido com quantidade para preencher.",
+                    arquivo=document.get("arquivo"),
+                    aba=ws.title,
+                )
+            )
+
+        for service in services_to_fill:
+            quantity = service.get("impresso_no_mes")
+            matching_rows = []
+            for row in range(5, 15):
+                row_tipo = ws.cell(row, 2).value
+                row_desc = ws.cell(row, 3).value
+                if row_matches_service(str(row_tipo), str(row_desc), service):
+                    matching_rows.append(row)
+
+            if len(matching_rows) != 1:
+                sheet_checks.append(
+                    validation_check(
+                        "atencao",
+                        "Servico extraido nao encontrou exatamente uma linha no modelo.",
+                        arquivo=document.get("arquivo"),
+                        aba=ws.title,
+                        servico=service_label(service),
+                        linhas=matching_rows,
+                    )
+                )
+                continue
+
+            if not month_col:
+                continue
+
+            row = matching_rows[0]
+            cell_key = (ws.title, row, month_col)
+            previous_file = written_cells.get(cell_key)
+            if previous_file:
+                sheet_checks.append(
+                    validation_check(
+                        "atencao",
+                        "Celula ja havia sido preenchida por outro arquivo.",
+                        arquivo=document.get("arquivo"),
+                        arquivo_anterior=previous_file,
+                        aba=ws.title,
+                        celula=f"{get_column_letter(month_col)}{row}",
+                    )
+                )
+            written_cells[cell_key] = str(document.get("arquivo") or "")
+
+            cell = ws.cell(row, month_col)
+            cell.value = quantity
+            cell.number_format = "#,##0"
+            if cell.value != quantity:
+                sheet_checks.append(
+                    validation_check(
+                        "atencao",
+                        "Valor gravado na planilha diverge da quantidade extraida.",
+                        arquivo=document.get("arquivo"),
+                        aba=ws.title,
+                        celula=f"{get_column_letter(month_col)}{row}",
+                        quantidade_extraida=quantity,
+                        quantidade_gravada=cell.value,
+                    )
+                )
+                continue
+
+            filled_cells.append(
+                {
+                    "celula": f"{get_column_letter(month_col)}{row}",
+                    "tipo": service.get("tipo"),
+                    "descricao": service.get("descricao"),
+                    "quantidade": quantity,
+                }
+            )
+
+        if len(filled_cells) == len(services_to_fill) and services_to_fill:
+            sheet_checks.append(
+                validation_check(
+                    "ok",
+                    "Todas as quantidades extraidas foram preenchidas na planilha.",
+                    arquivo=document.get("arquivo"),
+                    aba=ws.title,
+                    quantidade=len(filled_cells),
+                )
+            )
+        elif services_to_fill:
+            sheet_checks.append(
+                validation_check(
+                    "atencao",
+                    "Nem todas as quantidades extraidas foram preenchidas na planilha.",
+                    arquivo=document.get("arquivo"),
+                    aba=ws.title,
+                    extraidas=len(services_to_fill),
+                    preenchidas=len(filled_cells),
+                )
+            )
+
+        sheet_validation = validation_result(sheet_checks)
+        workbook_checks.extend(sheet_checks)
 
         filled_summary.append(
             {
@@ -461,6 +904,7 @@ def build_workbook(documents: list[dict[str, Any]]) -> dict[str, Any] | None:
                 "mes_coluna": get_column_letter(month_col) if month_col else None,
                 "mes_ano": f"{month_year[0]:02d}/{month_year[1]}" if month_year else None,
                 "celulas": filled_cells,
+                "conferencia": sheet_validation,
             }
         )
     for sigla, ws in sheets_by_sigla.items():
@@ -479,6 +923,7 @@ def build_workbook(documents: list[dict[str, Any]]) -> dict[str, Any] | None:
         "nome_arquivo": output_name,
         "resumo": filled_summary,
         "previews": previews,
+        "conferencia": validation_result(workbook_checks),
     }
 
 
