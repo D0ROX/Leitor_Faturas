@@ -8,6 +8,9 @@ const money = new Intl.NumberFormat("pt-BR", {
   style: "currency",
   currency: "BRL",
 });
+const integer = new Intl.NumberFormat("pt-BR", {
+  maximumFractionDigits: 0,
+});
 
 function setStatus(message, isError = false) {
   statusBox.textContent = message;
@@ -35,8 +38,80 @@ function formatMoney(value, fallback) {
   return fallback || "-";
 }
 
+function formatInteger(value) {
+  if (typeof value === "number" && Number.isInteger(value)) return integer.format(value);
+  return value;
+}
+
 function valueOrDash(value) {
   return value === null || value === undefined || value === "" ? "-" : value;
+}
+
+function statusLabel(status) {
+  if (status === "ok") return "OK";
+  if (status === "info") return "Info";
+  return "Atenção";
+}
+
+function detailValue(value) {
+  if (typeof value === "number" && Number.isInteger(value)) return formatInteger(value);
+  if (typeof value === "number") return value.toLocaleString("pt-BR");
+  if (Array.isArray(value)) return value.join(", ");
+  return value;
+}
+
+function renderValidation(conferencia, title = "Conferência") {
+  const section = document.createElement("section");
+  section.className = "wide validation";
+
+  const status = conferencia?.status || "atencao";
+  const resumo = conferencia?.resumo || {};
+  const itens = conferencia?.itens || [];
+  const alerts = itens.filter((item) => item.status === "atencao");
+
+  const titleElement = document.createElement("h3");
+  titleElement.textContent = title;
+
+  const badge = document.createElement("span");
+  badge.className = `validation-badge ${status}`;
+  badge.textContent = statusLabel(status);
+  titleElement.appendChild(badge);
+  section.appendChild(titleElement);
+
+  const summary = document.createElement("p");
+  summary.className = "validation-summary";
+  summary.textContent = `OK: ${resumo.ok || 0} | Info: ${resumo.info || 0} | Atenção: ${resumo.atencao || 0}`;
+  section.appendChild(summary);
+
+  if (!alerts.length) {
+    const ok = document.createElement("p");
+    ok.className = "validation-ok";
+    ok.textContent = "Conferência sem alertas.";
+    section.appendChild(ok);
+    return section;
+  }
+
+  const list = document.createElement("ul");
+  list.className = "validation-list";
+  for (const item of alerts) {
+    const li = document.createElement("li");
+    const message = document.createElement("strong");
+    message.textContent = item.mensagem;
+    li.appendChild(message);
+
+    const details = Object.entries(item)
+      .filter(([key]) => !["status", "mensagem"].includes(key))
+      .map(([key, value]) => `${key}: ${detailValue(value)}`)
+      .join(" | ");
+    if (details) {
+      const small = document.createElement("small");
+      small.textContent = details;
+      li.appendChild(small);
+    }
+    list.appendChild(li);
+  }
+  section.appendChild(list);
+  return section;
 }
 
 function table(headers, rows) {
@@ -57,7 +132,8 @@ function table(headers, rows) {
     const tr = document.createElement("tr");
     for (const header of headers) {
       const td = document.createElement("td");
-      td.textContent = valueOrDash(header.render(row));
+      const value = header.render(row);
+      td.textContent = valueOrDash(header.number ? formatInteger(value) : value);
       if (header.number) td.className = "number";
       tr.appendChild(td);
     }
@@ -168,7 +244,7 @@ function renderDocument(documentData) {
   pre.textContent = documentData.texto_bruto || "";
   raw.appendChild(pre);
 
-  grid.append(locacao, servicos, totais, raw);
+  grid.append(locacao, servicos, totais, renderValidation(documentData.conferencia, "Conferência da extração"), raw);
   article.append(header, grid);
   return article;
 }
@@ -227,6 +303,7 @@ function renderWorkbook(planilha) {
     ),
   );
   grid.appendChild(summary);
+  grid.appendChild(renderValidation(planilha.conferencia, "Conferência da planilha"));
 
   for (const preview of planilha.previews || []) {
     const section = document.createElement("section");
@@ -249,7 +326,7 @@ function previewTable(rows) {
     const tr = document.createElement("tr");
     for (const value of row) {
       const td = document.createElement("td");
-      td.textContent = valueOrDash(value);
+      td.textContent = valueOrDash(formatInteger(value));
       tr.appendChild(td);
     }
     tableElement.appendChild(tr);
